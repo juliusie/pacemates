@@ -167,6 +167,16 @@ input[type=range]:disabled{opacity:.4}
 .empty b{display:block;font-size:17px;font-weight:600;margin-bottom:6px}
 .empty p{color:var(--muted);margin-bottom:18px}
 
+/* ---------- AI helper ---------- */
+.aibox{display:flex;gap:9px;margin:0 0 6px}
+.aibox .field{flex:1;min-width:0;min-height:46px;border-radius:23px;padding:0 16px;font-size:15px}
+.aibox .aibtn{flex:none;min-height:46px}
+.aifine{margin:0 4px 12px;font-size:11.5px;line-height:1.35}
+.ainote{margin:2px 0 12px;padding:10px 14px;border-radius:14px;background:var(--sky-100);border:1px solid var(--sky-300);font-size:13.5px;color:var(--ink-2)}
+.ainote b{color:var(--ink);font-weight:600}
+.why{margin-top:10px;padding:9px 12px;border-radius:12px;background:var(--sky-50);border:1px solid var(--line);font-size:12.5px;color:var(--ink-2)}
+.why b{color:var(--sky-700);font-weight:600}
+
 /* ---------- filters ---------- */
 .sec{padding:22px 0 6px;border-bottom:1px solid var(--line)}
 .sec:last-of-type{border-bottom:0}
@@ -387,11 +397,13 @@ const state = {
   user: null, clubs: [], stats: null,
   filters: Object.assign(defaultFilters(), prefs.filters),
   sort: prefs.sort || 'match',
-  q: '', view: 'loading', param: null, back: 'list'
+  q: '', view: 'loading', param: null, back: 'list',
+  aiOn: false, aiText: '', aiNote: '', aiWhy: {}      // AI helper: switched on by the server, the runner's words, what it understood, why-lines per club
 };
+const resetAi = () => { state.aiText = ''; state.aiNote = ''; state.aiWhy = {}; };
 const persist = () => Prefs.save(state);
 const me = () => state.user;
-async function loadClubs() { state.clubs = (await api('GET', '/clubs')).clubs; }
+async function loadClubs() { const r = await api('GET', '/clubs'); state.clubs = r.clubs; state.aiOn = !!r.ai; }
 async function loadStats() { state.stats = await api('GET', '/public'); }
 
 const isMember = c => { const u = me(); return !!u && c.members.some(m => m.userId === u.id); };
@@ -515,6 +527,7 @@ function clubCard(c) {
     '<div class="facts"><span>' + icon('speed') + fmtPace(c.pace) + ' /km</span><span>' + icon('route') + c.dist + ' km</span><span>' + icon('clock') + esc(scheduleText(c)) + '</span></div>' +
     '<p class="next">Next run: <b>' + runLabel(run) + '</b> · ' + distanceLabel(c) + '</p>' +
     '<div class="tags">' + c.types.map(t => '<span class="tag">' + esc(t) + '</span>').join('') + (c.women ? '<span class="tag red">Women only</span>' : '') + '</div>' +
+    (state.aiWhy[c.id] ? '<p class="why"><b>Why:</b> ' + esc(state.aiWhy[c.id]) + '</p>' : '') +
     '<div class="cfoot"><div class="stack">' + shown.map(m => avatar(m.name)).join('') + (more > 0 ? '<span class="av more">+' + more + '</span>' : '') + '</div>' +
     '<span' + (sp > 0 && sp <= 2 ? ' class="low"' : '') + '>' + (sp > 0 ? plural(c.members.length, 'runner', 'runners') + ' · ' + plural(sp, 'spot left', 'spots left') : 'Club is full') + '</span></div></article>';
 }
@@ -575,9 +588,21 @@ function vLogin() {
     '<p class="fine" style="text-align:center;margin-top:16px">New here? <button type="button" class="link" data-go="signup">Create an account</button></p></form>';
 }
 
+/* AI helper: the runner types a wish, the server turns it into filters (the same filters as below, so they can change them). */
+function aiBox(list) {
+  if (!state.aiOn) return '';
+  return '<form class="aibox" data-form="ai" novalidate><label class="sr" for="aiText">Describe your run</label>' +
+    '<input class="field" id="aiText" name="text" maxlength="300" placeholder="Describe your perfect run" value="' + esc(state.aiText) + '" autocomplete="off">' +
+    '<button class="btn btn-sm aibtn" type="submit">Ask AI</button></form>' +
+    '<p class="fine aifine">AI helper (Claude by Anthropic): your words are sent to an AI service to set the filters. Please do not type names or personal details.</p>' +
+    (state.aiNote ? '<p class="ainote"><b>AI understood:</b> ' + esc(state.aiNote) + ' <span class="fine">You can change any filter below.</span></p>' +
+      (list.length ? '<button class="link" data-act="explain" style="margin:0 0 8px">Why these clubs?</button>' : '') : '');
+}
+
 function vList() {
   const u = me(), list = visibleClubs(), f = state.filters, n = filterGroups(f), pills = activeFilters(f);
   return '<header class="head"><p class="eyebrow">' + greeting() + ', ' + esc(firstName(u.name)) + '</p><h1>Running clubs near ' + esc(u.hood) + '</h1></header>' +
+    aiBox(list) +
     '<div class="searchrow"><label class="search">' + icon('search') + '<span class="sr">Search clubs</span>' +
     '<input type="search" id="q" placeholder="Search clubs or places" value="' + esc(state.q) + '" autocomplete="off"></label>' +
     '<button class="iconbtn" data-go="filters" aria-label="Filters' + (n ? ', ' + n + ' active' : '') + '">' + icon('sliders') + (n ? '<span class="count">' + n + '</span>' : '') + '</button></div>' +
@@ -802,8 +827,20 @@ function authBody(d) {
     hood: d.hood, pace: +d.pace, days: list(d.days).map(Number), langs: list(d.langs) };
 }
 async function startSession(r, message) {
-  Token.set(r.token); state.user = r.user; state.filters = defaultFilters(); state.q = '';
+  Token.set(r.token); state.user = r.user; state.filters = defaultFilters(); state.q = ''; resetAi();
   persist(); await loadClubs(); go('list'); toast(message);
+}
+async function doAsk(d) {
+  const text = String(d.text || '').trim();
+  if (text.length < 3) { toast('Describe the run you want in a few words.'); return; }
+  try {
+    const r = await api('POST', '/ai/wish', { text: text }), f = r.filters || {};
+    state.filters = Object.assign(defaultFilters(), {
+      pace: f.pace == null ? null : f.pace, tol: f.tol || 30, hoods: f.hoods || [], days: f.days || [], times: f.times || [],
+      dists: f.dists || [], types: f.types || [], langs: f.langs || [], open: !!f.open });
+    state.q = ''; state.aiText = text; state.aiNote = r.understood || 'Filters set.'; state.aiWhy = {};
+    persist(); render(true);
+  } catch (e) { if (e.status === 401) throw e; toast(e.message); }
 }
 async function doSignup(d) {
   const b = authBody(d);
@@ -863,7 +900,7 @@ function sessionExpired() {
 async function act(name, el) {
   let oldHtml = null;
   try {
-    if (name === 'logout') { Token.clear(); state.user = null; state.clubs = []; await loadStats().catch(() => {}); go('welcome'); }
+    if (name === 'logout') { Token.clear(); state.user = null; state.clubs = []; resetAi(); await loadStats().catch(() => {}); go('welcome'); }
     else if (name === 'retry') { boot(); }
     else if (name === 'fblater') { fbSeen.mark(el.dataset.id); render(true); }
     else if (name === 'deleteaccount') {
@@ -871,14 +908,19 @@ async function act(name, el) {
         await api('DELETE', '/me'); Token.clear(); state.user = null; state.clubs = []; await loadStats().catch(() => {}); go('welcome'); toast('Account deleted');
       }
     }
-    else if (name === 'resetfilters') { state.filters = defaultFilters(); persist(); render(true); }
-    else if (name === 'clearfilters') { state.filters = defaultFilters(); state.q = ''; persist(); render(true); }
+    else if (name === 'resetfilters') { state.filters = defaultFilters(); resetAi(); persist(); render(true); }
+    else if (name === 'clearfilters') { state.filters = defaultFilters(); state.q = ''; resetAi(); persist(); render(true); }
+    else if (name === 'explain') {
+      el.disabled = true; oldHtml = el.innerHTML; el.textContent = 'Please wait…';
+      const r = await api('POST', '/ai/explain', { text: state.aiText, clubIds: visibleClubs().slice(0, 3).map(c => c.id) });
+      state.aiWhy = r.why || {}; render(true);
+    }
     else if (name === 'unfilter') {
       const key = el.dataset.key, val = el.dataset.value, f = state.filters;
       if (Array.isArray(f[key])) f[key] = f[key].filter(x => String(x) !== val);
       else if (key === 'open' || key === 'women') f[key] = false;
       else f[key] = null;
-      persist(); render(true);
+      state.aiWhy = {}; persist(); render(true);
     }
     else if (name === 'join' || name === 'leave') {
       el.disabled = true; oldHtml = el.innerHTML; el.textContent = 'Please wait…';
@@ -904,8 +946,8 @@ appEl.addEventListener('keydown', e => {
 appEl.addEventListener('submit', async e => {
   e.preventDefault();
   const form = e.target, d = formData(form), kind = form.dataset.form, btn = form.querySelector('[type=submit]');
-  if (kind === 'filters') { state.filters = readFilters(d); persist(); go('list'); return; }
-  const run = { signup: doSignup, login: doLogin, profile: doProfile, create: doCreate, feedback: doFeedback }[kind];
+  if (kind === 'filters') { state.filters = readFilters(d); resetAi(); persist(); go('list'); return; }
+  const run = { signup: doSignup, login: doLogin, profile: doProfile, create: doCreate, feedback: doFeedback, ai: doAsk }[kind];
   if (!run || (btn && btn.disabled)) return;
   const label = btn ? btn.innerHTML : '';
   if (btn) { btn.disabled = true; btn.textContent = 'Please wait…'; }
