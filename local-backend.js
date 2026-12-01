@@ -43,7 +43,7 @@ async function hash(pw, salt) {
 const rid = () => Array.from(crypto.getRandomValues(new Uint8Array(4))).map(b => b.toString(16).padStart(2, '0')).join('');
 
 /* ---------- views of the data (same shapes as the server) ---------- */
-const pubUser = u => ({ userId: u.id, name: displayName(u.name), nationality: u.nationality, gender: u.gender, pace: u.pace });
+const pubUser = u => ({ userId: u.id, name: displayName(u.name), pace: u.pace });   // other members see first name, last initial and pace only
 const ownUser = u => ({ id: u.id, name: u.name, gender: u.gender, nationality: u.nationality, hood: u.hood, pace: u.pace, days: u.days, langs: u.langs });
 function pubClub(db, c) {
   const f = db.users[c.founderId];
@@ -112,9 +112,53 @@ async function handle(method, path, body, token) {
     const u = need();
     delete db.users[u.id]; delete db.creds[u.id];
     db.clubs.forEach(c => { c.members = c.members.filter(i => i !== u.id); });
+    db.friends = (db.friends || []).filter(f => f.a !== u.id && f.b !== u.id);
     Object.keys(db.sessions).forEach(t => { if (db.sessions[t] === u.id) delete db.sessions[t]; });
     log(db, displayName(u.name) + ' deleted the account');
     return done({ ok: true });
+  }
+
+  /* friends: a request has to be accepted before anyone sees more than a name and a pace */
+  db.friends = db.friends || [];
+  const friendsView = me => {
+    const out = { friends: [], incoming: [], outgoing: [] };
+    db.friends.forEach(f => {
+      if (f.a !== me.id && f.b !== me.id) return;
+      const o = db.users[f.a === me.id ? f.b : f.a]; if (!o) return;
+      if (f.status === 'accepted') out.friends.push({ id: f.id, userId: o.id, name: displayName(o.name), pace: o.pace, hood: o.hood, clubs: db.clubs.filter(c => c.members.includes(o.id)).map(c => ({ id: c.id, name: c.name })) });
+      else if (f.b === me.id) out.incoming.push({ id: f.id, userId: o.id, name: displayName(o.name), pace: o.pace });
+      else out.outgoing.push({ id: f.id, userId: o.id, name: displayName(o.name) });
+    });
+    return out;
+  };
+  if (route === 'GET friends') return friendsView(need());
+  if (route === 'POST friends/request') {
+    const me = need(), target = db.users[String(body.userId || '')];
+    if (!target) throw fail(404, 'Runner not found.');
+    if (target.id === me.id) throw fail(400, 'You cannot add yourself.');
+    const existing = db.friends.find(f => (f.a === me.id && f.b === target.id) || (f.a === target.id && f.b === me.id));
+    let status = 'pending';
+    if (existing) {
+      if (existing.status === 'accepted') throw fail(409, 'You are already friends.');
+      if (existing.a === me.id) throw fail(409, 'You already sent a request.');
+      existing.status = 'accepted'; status = 'accepted';
+      log(db, displayName(me.name) + ' and ' + displayName(target.name) + ' are now friends');
+    } else {
+      if (db.friends.filter(f => f.a === me.id && f.status === 'pending').length >= 20) throw fail(429, 'You have many open requests. Wait for answers first.');
+      db.friends.push({ id: rid(), a: me.id, b: target.id, status: 'pending', created: nowIso() });
+      log(db, displayName(me.name) + ' sent a friend request');
+    }
+    return done(Object.assign(friendsView(me), { status: status }));
+  }
+  const fm = /^POST friends\/([^/]+)\/(accept|remove)$/.exec(route);
+  if (fm) {
+    const me = need(), f = db.friends.find(x => x.id === fm[1]);
+    if (!f || (f.a !== me.id && f.b !== me.id)) throw fail(404, 'Not found.');
+    if (fm[2] === 'accept') {
+      if (f.status !== 'pending' || f.b !== me.id) throw fail(403, 'Only the person who was asked can accept.');
+      f.status = 'accepted';
+    } else db.friends = db.friends.filter(x => x.id !== f.id);
+    return done(Object.assign(friendsView(me), { status: fm[2] === 'accept' ? 'accepted' : 'removed' }));
   }
 
   if (route === 'GET clubs') { need(); return { clubs: db.clubs.map(c => pubClub(db, c)) }; }

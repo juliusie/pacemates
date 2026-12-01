@@ -202,6 +202,10 @@ input[type=range]:disabled{opacity:.4}
 .member b{font-size:14.5px;font-weight:600}
 .member .fine{margin-top:1px}
 .member.me .av{background:var(--red)!important}
+.member .mi{flex:1;min-width:0}
+.btn.friendbtn{flex:none;width:auto;min-height:34px;padding:0 13px;border-radius:17px;font-size:12.5px;white-space:nowrap}
+.friendtag{flex:none;font-size:12px;color:var(--sky-700);font-weight:600}
+.linkrow{display:flex;gap:14px;flex-wrap:wrap;align-items:center}
 .notice{padding:12px 14px;margin-top:14px;border-radius:14px;background:var(--red-50);border:1px solid rgba(229,72,77,.3);color:#FF9A9E;font-size:13.5px;font-weight:500}
 
 /* ---------- profile ---------- */
@@ -398,13 +402,33 @@ const state = {
   filters: Object.assign(defaultFilters(), prefs.filters),
   sort: prefs.sort || 'match',
   q: '', view: 'loading', param: null, back: 'list',
-  aiOn: false, aiText: '', aiNote: '', aiWhy: {}      // AI helper: switched on by the server, the runner's words, what it understood, why-lines per club
+  aiOn: false, aiText: '', aiNote: '', aiWhy: {},      // AI helper: switched on by the server, the runner's words, what it understood, why-lines per club
+  friendsOn: true, friends: { friends: [], incoming: [], outgoing: [] }
 };
+const noFriends = () => ({ friends: [], incoming: [], outgoing: [] });
 const resetAi = () => { state.aiText = ''; state.aiNote = ''; state.aiWhy = {}; };
 const persist = () => Prefs.save(state);
 const me = () => state.user;
 async function loadClubs() { const r = await api('GET', '/clubs'); state.clubs = r.clubs; state.aiOn = !!r.ai; }
 async function loadStats() { state.stats = await api('GET', '/public'); }
+async function loadFriends() {
+  try { const r = await api('GET', '/friends'); state.friends = { friends: r.friends || [], incoming: r.incoming || [], outgoing: r.outgoing || [] }; }
+  catch (e) { if (e.status === 401) throw e; if (e.status === 404) state.friendsOn = false; }
+}
+async function refreshFriends() {
+  if (!me() || !state.friendsOn) return;
+  try {
+    const before = JSON.stringify(state.friends);
+    await loadFriends();
+    if (JSON.stringify(state.friends) !== before && ['club', 'profile', 'friends'].includes(state.view)) render(true);
+  } catch (e) { if (e.status === 401) sessionExpired(); }
+}
+/* How am I connected to this runner? friend, incoming (they asked me), outgoing (I asked them) or none. */
+function relation(userId) {
+  const f = state.friends;
+  const inc = f.incoming.find(x => x.userId === userId), out = f.outgoing.find(x => x.userId === userId), fr = f.friends.find(x => x.userId === userId);
+  return fr ? { kind: 'friend', row: fr } : inc ? { kind: 'incoming', row: inc } : out ? { kind: 'outgoing', row: out } : { kind: 'none' };
+}
 
 const isMember = c => { const u = me(); return !!u && c.members.some(m => m.userId === u.id); };
 const spots = c => c.max - c.members.length;
@@ -588,6 +612,22 @@ function vLogin() {
     '<p class="fine" style="text-align:center;margin-top:16px">New here? <button type="button" class="link" data-go="signup">Create an account</button></p></form>';
 }
 
+/* Calendar file for the next runs of a club (times are the club's local times, so they land at the right hour in any calendar app). */
+function icsFor(c) {
+  const pad = n => String(n).padStart(2, '0');
+  const local = d => d.getFullYear() + pad(d.getMonth() + 1) + pad(d.getDate()) + 'T' + pad(d.getHours()) + pad(d.getMinutes()) + '00';
+  const text = s => String(s).replace(/[\\,;]/g, m => '\\' + m).replace(/\n/g, '\\n');
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+/, '');
+  const lines = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//PaceMates//EN', 'CALSCALE:GREGORIAN'];
+  runTimes(c, 3).forEach(d => {
+    lines.push('BEGIN:VEVENT', 'UID:' + c.id + '-' + local(d) + '@pacemates', 'DTSTAMP:' + stamp, 'DTSTART:' + local(d), 'DTEND:' + local(new Date(d.getTime() + 3600000)),
+      'SUMMARY:' + text(c.name + ' (PaceMates run)'), 'LOCATION:' + text(c.meet + ', ' + c.hood + ', Madrid'),
+      'DESCRIPTION:' + text('Pace ' + fmtPace(c.pace) + ' min/km, ' + c.dist + ' km. ' + c.desc), 'END:VEVENT');
+  });
+  lines.push('END:VCALENDAR');
+  return lines.join('\r\n');
+}
+
 /* AI helper: the runner types a wish, the server turns it into filters (the same filters as below, so they can change them). */
 function aiBox(list) {
   if (!state.aiOn) return '';
@@ -646,10 +686,15 @@ function vClub() {
   const u = me(), joined = isMember(c), sp = spots(c), blocked = c.women && u.gender === 'Man';
   const runs = runTimes(c, 3);
   const members = c.members.map(m => {
-    const mine = m.userId === u.id;
-    return '<div class="member' + (mine ? ' me' : '') + '">' + avatar(m.name, true) + '<div><b>' + esc(m.name) + (mine ? ' (you)' : '') +
+    const mine = m.userId === u.id, rel = relation(m.userId);
+    const friendUi = mine || !state.friendsOn ? '' :
+      rel.kind === 'friend' ? '<span class="friendtag">Friends</span>' :
+      rel.kind === 'outgoing' ? '<span class="friendtag" style="color:var(--muted)">Requested</span>' :
+      rel.kind === 'incoming' ? '<button class="btn friendbtn" data-act="friendaccept" data-id="' + rel.row.id + '">Accept</button>' :
+      '<button class="btn friendbtn" data-act="friendreq" data-user="' + esc(m.userId) + '">Add friend</button>';
+    return '<div class="member' + (mine ? ' me' : '') + '">' + avatar(m.name, true) + '<div class="mi"><b>' + esc(m.name) + (mine ? ' (you)' : '') +
       (m.name === c.founder ? ' <span class="tag" style="margin-left:4px">Founder</span>' : '') + '</b>' +
-      '<div class="fine">' + esc(m.nationality) + ' · ' + esc(m.gender) + ' · ' + fmtPace(m.pace) + ' /km</div></div></div>';
+      '<div class="fine">' + fmtPace(m.pace) + ' /km</div></div>' + friendUi + '</div>';
   }).join('');
   const founder = c.founderId === u.id;
   const fbCard = (joined && !fbSeen.get()[c.id])
@@ -665,7 +710,8 @@ function vClub() {
   return backBtn(state.back) + '<div class="cover"><h1>' + esc(c.name) + '</h1><p>' + esc(c.hood) + ' · <span style="color:var(--sky-700)">' + matchScore(c) + '% match for you</span></p></div>' + fbCard +
     '<div class="grid"><div class="stat"><b>' + fmtPace(c.pace) + '</b><span>Pace /km</span></div><div class="stat"><b>' + c.dist + ' km</b><span>Distance</span></div>' +
     '<div class="stat"><b>' + levelOf(c) + '</b><span>Level</span></div><div class="stat"><b>' + c.members.length + ' / ' + c.max + '</b><span>Runners</span></div></div>' +
-    '<section class="block"><h2>Next runs</h2><ul class="runs">' + runs.map(d => '<li><b>' + runLabel(d) + '</b><span>' + esc(c.meet) + '</span></li>').join('') + '</ul></section>' +
+    '<section class="block"><h2>Next runs</h2><ul class="runs">' + runs.map(d => '<li><b>' + runLabel(d) + '</b><span>' + esc(c.meet) + '</span></li>').join('') + '</ul>' +
+    (runs.length ? '<button class="link" data-act="ics" data-id="' + c.id + '" style="margin-top:6px">Add the next ' + runs.length + ' runs to my calendar</button>' : '') + '</section>' +
     '<section class="block"><h2>Meeting point</h2><p><b>' + esc(c.meet) + '</b></p><p class="fine" style="margin-top:2px">' + esc(c.hood) + ' · ' + distanceLabel(c) + '</p></section>' +
     '<section class="block"><h2>About</h2><p>' + esc(c.desc) + '</p>' +
     '<div class="tags" style="margin-top:12px">' + c.types.map(t => '<span class="tag">' + esc(t) + '</span>').join('') + (c.women ? '<span class="tag red">Women only</span>' : '') +
@@ -710,6 +756,7 @@ function vProfile() {
   const u = me(), joined = state.clubs.filter(isMember), founded = state.clubs.filter(c => c.founderId === u.id).length;
   return '<div class="profile-top">' + avatar(u.name, true) + '<div><h1 style="font-size:22px">' + esc(u.name) + '</h1><p class="muted">' + esc(u.hood) + ' · ' + fmtPace(u.pace) + ' min/km</p></div></div>' +
     '<div class="kpis"><div class="kpi"><b>' + joined.length + '</b><span>Clubs</span></div><div class="kpi"><b>' + fmtPace(u.pace) + '</b><span>Pace /km</span></div><div class="kpi"><b>' + founded + '</b><span>Founded</span></div></div>' +
+    (state.friendsOn ? '<button class="rowbtn" data-go="friends"><span><b>Friends</b><small>' + (state.friends.incoming.length ? plural(state.friends.incoming.length, 'request', 'requests') + ' waiting for you' : plural(state.friends.friends.length, 'friend', 'friends')) + '</small></span>' + icon('next') + '</button>' : '') +
     '<button class="rowbtn" data-go="feedback"><span><b>Give feedback</b><small>Takes 30 seconds</small></span>' + icon('next') + '</button>' +
     '<form data-form="profile" novalidate>' +
     '<label class="f" for="pname">Full name</label><input class="field" id="pname" name="name" value="' + esc(u.name) + '" autocomplete="name">' +
@@ -725,6 +772,21 @@ function vProfile() {
     '<p class="fine" style="text-align:center;max-width:300px">' + (LOCAL_MODE ? 'Your profile is saved in this browser only. Deleting your account removes it.' : 'Your profile is stored in the PaceMates team database. Deleting your account removes it.') + '</p></div>';
 }
 
+function vFriends() {
+  const f = state.friends;
+  const row = (p, sub, right) => '<div class="member">' + avatar(p.name, true) + '<div class="mi"><b>' + esc(p.name) + '</b><div class="fine">' + sub + '</div></div>' + right + '</div>';
+  const requests = f.incoming.length ? '<section class="block"><h2>Requests</h2>' + f.incoming.map(p =>
+    row(p, fmtPace(p.pace) + ' /km', '<button class="btn friendbtn" data-act="friendaccept" data-id="' + p.id + '">Accept</button><button class="link" data-act="friendremove" data-id="' + p.id + '" style="margin-left:6px">Decline</button>')).join('') + '</section>' : '';
+  const friends = f.friends.length ? '<section class="block"><h2>' + plural(f.friends.length, 'friend', 'friends') + '</h2>' + f.friends.map(p =>
+    row(p, fmtPace(p.pace) + ' /km · ' + esc(p.hood) + '<br>' + (p.clubs.length ? 'Runs with: ' + p.clubs.map(c => esc(c.name)).join(', ') : 'Not in a club yet'),
+      '<button class="link" data-act="friendremove" data-id="' + p.id + '" data-confirm="1" style="color:var(--muted);font-size:12.5px">Remove</button>')).join('') + '</section>' : '';
+  const sent = f.outgoing.length ? '<section class="block"><h2>Sent requests</h2>' + f.outgoing.map(p =>
+    row(p, 'Waiting for an answer', '<button class="link" data-act="friendremove" data-id="' + p.id + '" style="color:var(--muted);font-size:12.5px">Cancel</button>')).join('') + '</section>' : '';
+  const empty = !f.incoming.length && !f.friends.length && !f.outgoing.length
+    ? '<div class="empty"><b>No friends yet</b><p>Open a club and tap <b>Add friend</b> next to a runner. They see your name and pace only after they accept.</p><button class="btn btn-red" data-go="list">Browse clubs</button></div>' : '';
+  return backBtn('profile', 'Profile') + '<h1>Friends</h1><p class="muted" style="margin-top:6px">Friends see your first name, pace, neighborhood and clubs. Never your gender or nationality.</p>' + requests + friends + sent + empty;
+}
+
 function vFeedback() {
   const ctx = String(state.param || ''), clubId = ctx.indexOf('club:') === 0 ? ctx.slice(5) : '', c = clubId ? clubById(clubId) : null;
   const back = c ? '<button class="back" data-go="club" data-id="' + c.id + '">' + icon('back') + 'Back</button>' : backBtn('profile');
@@ -738,8 +800,8 @@ function vFeedback() {
     '<div class="err" id="err" role="alert"></div><button class="btn btn-red" type="submit">Send feedback</button><div style="height:20px"></div></form>';
 }
 
-const VIEWS = { feedback: vFeedback, loading: vLoading, offline: vOffline, welcome: vWelcome, signup: vSignup, login: vLogin, list: vList, filters: vFilters, club: vClub, mine: vMine, create: vCreate, profile: vProfile };
-const TITLES = { feedback: 'Feedback · PaceMates', loading: 'PaceMates', offline: 'PaceMates', welcome: 'PaceMates: find your running club', signup: 'Create account · PaceMates', login: 'Log in · PaceMates', list: 'Clubs · PaceMates', filters: 'Filters · PaceMates', club: 'Club · PaceMates', mine: 'My clubs · PaceMates', create: 'Start a club · PaceMates', profile: 'Profile · PaceMates' };
+const VIEWS = { friends: vFriends, feedback: vFeedback, loading: vLoading, offline: vOffline, welcome: vWelcome, signup: vSignup, login: vLogin, list: vList, filters: vFilters, club: vClub, mine: vMine, create: vCreate, profile: vProfile };
+const TITLES = { friends: 'Friends · PaceMates', feedback: 'Feedback · PaceMates', loading: 'PaceMates', offline: 'PaceMates', welcome: 'PaceMates: find your running club', signup: 'Create account · PaceMates', login: 'Log in · PaceMates', list: 'Clubs · PaceMates', filters: 'Filters · PaceMates', club: 'Club · PaceMates', mine: 'My clubs · PaceMates', create: 'Start a club · PaceMates', profile: 'Profile · PaceMates' };
 const PUBLIC_VIEWS = ['welcome', 'login', 'signup'];
 
 /* =====================================================================
@@ -777,6 +839,7 @@ function go(view, param) {
   state.view = view; state.param = param || null;
   render(false);
   if (['list', 'mine', 'club'].includes(view)) refreshClubs();
+  if (['club', 'profile', 'friends'].includes(view)) refreshFriends();
 }
 function setErr(msg, field) {
   const e = document.getElementById('err'); if (e) e.textContent = msg;
@@ -827,8 +890,8 @@ function authBody(d) {
     hood: d.hood, pace: +d.pace, days: list(d.days).map(Number), langs: list(d.langs) };
 }
 async function startSession(r, message) {
-  Token.set(r.token); state.user = r.user; state.filters = defaultFilters(); state.q = ''; resetAi();
-  persist(); await loadClubs(); go('list'); toast(message);
+  Token.set(r.token); state.user = r.user; state.filters = defaultFilters(); state.q = ''; resetAi(); state.friends = noFriends();
+  persist(); await loadClubs(); go('list'); toast(message); refreshFriends();
 }
 async function doAsk(d) {
   const text = String(d.text || '').trim();
@@ -894,13 +957,13 @@ async function refreshClubs() {
   } catch (e) { if (e.status === 401) sessionExpired(); }
 }
 function sessionExpired() {
-  Token.clear(); state.user = null; state.clubs = []; go('welcome'); toast('Please log in again.');
+  Token.clear(); state.user = null; state.clubs = []; state.friends = noFriends(); go('welcome'); toast('Please log in again.');
 }
 
 async function act(name, el) {
   let oldHtml = null;
   try {
-    if (name === 'logout') { Token.clear(); state.user = null; state.clubs = []; resetAi(); await loadStats().catch(() => {}); go('welcome'); }
+    if (name === 'logout') { Token.clear(); state.user = null; state.clubs = []; resetAi(); state.friends = noFriends(); await loadStats().catch(() => {}); go('welcome'); }
     else if (name === 'retry') { boot(); }
     else if (name === 'fblater') { fbSeen.mark(el.dataset.id); render(true); }
     else if (name === 'deleteaccount') {
@@ -910,6 +973,20 @@ async function act(name, el) {
     }
     else if (name === 'resetfilters') { state.filters = defaultFilters(); resetAi(); persist(); render(true); }
     else if (name === 'clearfilters') { state.filters = defaultFilters(); state.q = ''; resetAi(); persist(); render(true); }
+    else if (name === 'ics') {
+      const c = clubById(el.dataset.id); if (!c) return;
+      const blob = new Blob([icsFor(c)], { type: 'text/calendar;charset=utf-8' }), url = URL.createObjectURL(blob), a = document.createElement('a');
+      a.href = url; a.download = c.name.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-|-$/g, '') + '.ics'; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500); toast('Calendar file downloaded. Open it to add the runs.');
+    }
+    else if (name === 'friendreq' || name === 'friendaccept' || name === 'friendremove') {
+      if (name === 'friendremove' && el.dataset.confirm && !window.confirm('Remove this friend?')) return;
+      el.disabled = true; oldHtml = el.innerHTML; el.textContent = 'Please wait…';
+      const r = name === 'friendreq' ? await api('POST', '/friends/request', { userId: el.dataset.user })
+        : await api('POST', '/friends/' + el.dataset.id + '/' + (name === 'friendaccept' ? 'accept' : 'remove'));
+      state.friends = { friends: r.friends || [], incoming: r.incoming || [], outgoing: r.outgoing || [] };
+      toast(r.status === 'accepted' ? 'You are now friends' : r.status === 'pending' ? 'Friend request sent' : 'Removed'); render(true);
+    }
     else if (name === 'explain') {
       el.disabled = true; oldHtml = el.innerHTML; el.textContent = 'Please wait…';
       const r = await api('POST', '/ai/explain', { text: state.aiText, clubIds: visibleClubs().slice(0, 3).map(c => c.id) });
@@ -978,7 +1055,7 @@ appEl.addEventListener('input', e => { if (e.target.closest('form[data-form="fil
 async function boot() {
   state.view = 'loading'; render(false);
   try {
-    if (Token.get()) { state.user = (await api('GET', '/me')).user; await loadClubs(); state.view = 'list'; }
+    if (Token.get()) { state.user = (await api('GET', '/me')).user; await loadClubs(); state.view = 'list'; refreshFriends(); }
     else { await loadStats(); state.view = 'welcome'; }
   } catch (e) {
     if (e.status === 401) { Token.clear(); state.user = null; await loadStats().catch(() => {}); state.view = 'welcome'; }
